@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Giám sát độ ẩm & bơm (Arduino)</title>
+<style>
+  :root { --bg:#0b0e14; --card:#121826; --accent:#7c3aed; --text:#eef2ff; --muted:#9aa3b2; --ok:#10b981; --bad:#ef4444; }
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--text);font:14px/1.4 system-ui,Segoe UI,Roboto}
+  .wrap{max-width:1000px;margin:32px auto;padding:0 16px;display:grid;gap:16px}
+  .row{display:grid;gap:16px;grid-template-columns:1fr}
+  @media (min-width:900px){.row{grid-template-columns:2fr 1fr}}
+  .card{background:var(--card);border-radius:16px;padding:16px;box-shadow:0 10px 30px rgba(0,0,0,.3)}
+  h1{font-size:22px;margin:0 0 8px}
+  .muted{color:var(--muted)}
+  button,.btn{background:var(--accent);border:none;color:#fff;padding:10px 14px;border-radius:12px;cursor:pointer;font-weight:600}
+  button[disabled]{opacity:.6;cursor:not-allowed}
+  .btn-ghost{background:transparent;border:1px solid #283046}
+  .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .big{font-size:42px;font-weight:800;margin:8px 0}
+  .pill{display:inline-block;padding:6px 10px;border-radius:999px;font-weight:700}
+  .ok{background:rgba(16,185,129,.12);color:var(--ok);border:1px solid rgba(16,185,129,.3)}
+  .bad{background:rgba(239,68,68,.12);color:var(--bad);border:1px solid rgba(239,68,68,.3)}
+  label{display:block;margin:8px 0 6px}
+  input[type="number"]{width:100%;padding:10px;border-radius:10px;border:1px solid #2a3248;background:#0f1423;color:var(--text)}
+  .log{height:220px;overflow:auto;background:#0f1423;border-radius:12px;padding:10px;font-family:ui-monospace,Consolas,monospace}
+  canvas{width:100%;height:200px;background:#0f1423;border-radius:12px}
+  .row2{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+  .hint{font-size:12px;color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>Giám sát độ ẩm & chế độ chạy</h1>
+    <div class="grid">
+      <div>
+        <div class="muted">Trạng thái kết nối</div>
+        <div id="conn" class="pill bad">Chưa kết nối</div>
+        <div style="margin-top:10px;display:flex;gap:10px;flex-wrap:wrap">
+          <button id="btnConnect">Kết nối Serial</button>
+          <button id="btnDisconnect" class="btn-ghost" disabled>Ngắt kết nối</button>
+          <button id="btnRead" class="btn-ghost" disabled>Đọc (r)</button>
+        </div>
+        <div class="hint" style="margin-top:8px">
+          Dùng Chrome/Edge. Khi kết nối, chọn đúng cổng COM của Arduino (baud 9600).
+        </div>
+      </div>
+      <div>
+        <div class="muted">Bơm</div>
+        <div id="pumpState" class="big">—</div>
+        <div class="muted">Độ ẩm (SOIL)</div>
+        <div id="soilVal" class="big">—</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="row">
+    <div class="card">
+      <div class="muted">Biểu đồ SOIL (giá trị A0: 0–1023)</div>
+      <canvas id="chart" width="800" height="200"></canvas>
+    </div>
+    <div class="card">
+      <div class="muted">Ngưỡng & điều khiển</div>
+      <div class="row2">
+        <div>
+          <label for="high">HIGH_TH (khô → bật)</label>
+          <input id="high" type="number" min="0" max="1023" step="1" value="700">
+          <button id="btnSetHigh" class="btn" disabled>Gửi HIGH_TH</button>
+        </div>
+        <div>
+          <label for="low">LOW_TH (ẩm → tắt)</label>
+          <input id="low" type="number" min="0" max="1023" step="1" value="500">
+          <button id="btnSetLow" class="btn" disabled>Gửi LOW_TH</button>
+        </div>
+        <div>
+          <label>Điều khiển thủ công</label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button id="btnOn" class="btn" disabled>BƠM ON (1)</button>
+            <button id="btnOff" class="btn-ghost" disabled>BƠM OFF (0)</button>
+          </div>
+        </div>
+      </div>
+      <div class="hint" style="margin-top:8px">
+        Gửi lệnh: <code>r</code>, <code>1</code>, <code>0</code>, <code>h###</code>, <code>l###</code> (ví dụ: <code>h720</code>, <code>l520</code>).
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="muted" style="margin-bottom:6px">Nhật ký</div>
+    <div id="log" class="log"></div>
+  </div>
+</div>
+
+<script>
+let port, reader, writer, keepReading = false;
+const enc = new TextEncoder();
+const lineBreak = '\n';
+
+const $ = (id)=>document.getElementById(id);
+const ui = {
+  conn: $('conn'), soil: $('soilVal'), pump: $('pumpState'),
+  log: $('log'), chart: $('chart'),
+  btnConnect: $('btnConnect'), btnDisconnect: $('btnDisconnect'), btnRead: $('btnRead'),
+  btnOn: $('btnOn'), btnOff: $('btnOff'), btnSetHigh: $('btnSetHigh'), btnSetLow: $('btnSetLow'),
+  high: $('high'), low: $('low')
+};
+
+// simple sparkline
+const ctx = ui.chart.getContext('2d');
+let points = [];
+function drawChart() {
+  const w = ui.chart.width, h = ui.chart.height;
+  ctx.clearRect(0,0,w,h);
+  // grid
+  ctx.globalAlpha = .2;
+  ctx.beginPath();
+  for (let y=0; y<=1023; y+=256) {
+    const yy = h - (y/1023)*h;
+    ctx.moveTo(0,yy); ctx.lineTo(w,yy);
+  }
+  ctx.strokeStyle = '#334155'; ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  if (points.length < 2) return;
+  ctx.beginPath();
+  points.forEach((v,i)=>{
+    const x = i/(points.length-1)*w;
+    const y = h - (v/1023)*h;
+    if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+  });
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = '#7c3aed';
+  ctx.stroke();
+}
+
+function addPoint(val) {
+  points.push(val);
+  if (points.length > 200) points.shift();
+  drawChart();
+}
+
+function log(s) {
+  const at = new Date().toLocaleTimeString();
+  ui.log.textContent += `[${at}] ${s}\n`;
+  ui.log.scrollTop = ui.log.scrollHeight;
+}
+
+function setConn(yes) {
+  ui.conn.textContent = yes ? 'Đã kết nối' : 'Chưa kết nối';
+  ui.conn.className = 'pill ' + (yes ? 'ok' : 'bad');
+  ui.btnDisconnect.disabled = !yes;
+  ui.btnRead.disabled = !yes;
+  ui.btnOn.disabled = ui.btnOff.disabled = ui.btnSetHigh.disabled = ui.btnSetLow.disabled = !yes;
+}
+
+async function connect() {
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 9600 });
+    writer = port.writable.getWriter();
+
+    const textDecoder = new TextDecoderStream();
+    port.readable.pipeTo(textDecoder.writable);
+    const inputStream = textDecoder.readable
+      .pipeThrough(new TransformStream({
+        start() { this.buf = '' },
+        transform(chunk, controller) {
+          this.buf += chunk;
+          const lines = this.buf.split(/\r?\n/);
+          this.buf = lines.pop();
+          for (const line of lines) controller.enqueue(line.trim());
+        }
+      }));
+
+    reader = inputStream.getReader();
+    keepReading = true; setConn(true); log('Kết nối OK');
+
+    readLoop();
+  } catch (e) { console.error(e); log('Lỗi kết nối: ' + e); }
+}
+
+async function disconnect() {
+  keepReading = false;
+  try { reader && reader.releaseLock(); } catch {}
+  try { writer && writer.releaseLock(); } catch {}
+  try { await port.close(); } catch {}
+  setConn(false); log('Đã ngắt kết nối');
+}
+
+async function send(cmd) {
+  if (!writer) return;
+  await writer.write(enc.encode(cmd + lineBreak));
+  log('>> ' + cmd);
+}
+
+async function readLoop() {
+  while (keepReading) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+
+    log(value);
+
+    // Parse SOIL=####
+    const mSoil = value.match(/SOIL\s*=\s*(\d+)/i);
+    if (mSoil) {
+      const v = Number(mSoil[1]);
+      ui.soil.textContent = v;
+      addPoint(v);
+    }
+
+    // Parse pump state
+    if (/PUMP\s+ON/i.test(value) || /AUTO\s+ON/i.test(value)) {
+      ui.pump.textContent = 'BƠM: ON';
+      ui.pump.className = 'big';
+      ui.conn.className = 'pill ok';
+    }
+    if (/PUMP\s+OFF/i.test(value) || /AUTO\s+OFF/i.test(value)) {
+      ui.pump.textContent = 'BƠM: OFF';
+      ui.pump.className = 'big';
+    }
+
+    // Parse thresholds echo: HIGH_TH=### / LOW_TH=###
+    const mh = value.match(/HIGH_TH\s*=\s*(\d+)/i);
+    if (mh) ui.high.value = mh[1];
+    const ml = value.match(/LOW_TH\s*=\s*(\d+)/i);
+    if (ml) ui.low.value = ml[1];
+  }
+}
+
+ui.btnConnect.onclick = connect;
+ui.btnDisconnect.onclick = disconnect;
+ui.btnOn.onclick = ()=>send('1');
+ui.btnOff.onclick = ()=>send('0');
+ui.btnRead.onclick = ()=>send('r');
+ui.btnSetHigh.onclick = ()=>send('h' + Math.max(0, Math.min(1023, +ui.high.value||0)));
+ui.btnSetLow.onclick  = ()=>send('l' + Math.max(0, Math.min(1023, +ui.low.value||0)));
+
+if (!('serial' in navigator)) {
+  document.body.innerHTML = '<div class="wrap"><div class="card"><h1>Trình duyệt không hỗ trợ Web Serial</h1><p>Dùng Chrome/Edge bản mới trên máy tính.</p></div></div>';
+}
+</script>
+</body>
+</html>
